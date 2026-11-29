@@ -1,0 +1,89 @@
+name: Auto KowSU Build
+
+# Rebuilds the 6.12.30 (android16-6.12, 2025-07) kernel with KowSU whenever
+# KOWX712/KernelSU master moves. Runs a cheap check once a day and only
+# dispatches the real build (main.yml) when there is a new KowSU commit.
+
+permissions:
+  contents: write
+  actions: write
+
+on:
+  schedule:
+    - cron: "17 6 * * *" # 03:17 Argentina (UTC-3)
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if KowSU has not changed"
+        type: boolean
+        default: false
+
+concurrency:
+  group: auto-kowsu
+  cancel-in-progress: false
+
+jobs:
+  check-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Check for a new KowSU commit
+        id: check
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          latest="$(git ls-remote https://github.com/KOWX712/KernelSU.git refs/heads/master | cut -f1)"
+          if ! [[ "$latest" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Could not resolve KowSU master (got: '$latest')" >&2
+            exit 1
+          fi
+          last=""
+          if [ -f .github/auto-kowsu/last_sha ]; then
+            last="$(tr -d '[:space:]' < .github/auto-kowsu/last_sha)"
+          fi
+          echo "KowSU master: $latest"
+          echo "Last built:   ${last:-none}"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          if [ "$latest" != "$last" ] || [ "${FORCE:-false}" = "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "No new KowSU commit; nothing to build."
+          fi
+
+      - name: Dispatch the kernel build
+        if: steps.check.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run main.yml \
+            --repo "${{ github.repository }}" \
+            --ref main \
+            -f release_type=CI \
+            -f kernel_build_version=6.12.x-android16 \
+            -f os_patch_level=2025-07 \
+            -f page_size=4k \
+            -f brand_name=Tsuki \
+            -f commit_mode=verified \
+            -f root_flavor=KowSU \
+            -f use_susfs=false \
+            -f use_nomount=false \
+            -f test_release_notes=false
+
+      - name: Record the built KowSU commit
+        if: steps.check.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p .github/auto-kowsu
+          echo "${{ steps.check.outputs.latest }}" > .github/auto-kowsu/last_sha
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/auto-kowsu/last_sha
+          git commit -m "auto-kowsu: build for KowSU ${{ steps.check.outputs.latest }}"
+          git push origin HEAD:main
